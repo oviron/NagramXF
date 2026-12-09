@@ -21,6 +21,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import tw.nekomimi.nekogram.helpers.update.GitHubReleaseUpdater;
 import xyz.nextalone.nagram.NaConfig;
 
 public class UpdateHelper extends BaseRemoteHelper {
@@ -216,6 +217,11 @@ public class UpdateHelper extends BaseRemoteHelper {
     }
 
     public void checkNewVersionAvailable(Delegate delegate, boolean updateAlways) {
+        if (GitHubReleaseUpdater.isEnabled()) {
+            // Builds updated from GitHub releases must not pick up updates from the Telegram channel.
+            delegate.onTLResponse(null, null);
+            return;
+        }
         this.updateAlways = updateAlways;
         load(delegate);
     }
