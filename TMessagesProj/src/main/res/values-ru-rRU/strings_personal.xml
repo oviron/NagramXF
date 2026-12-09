@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- About screen of the personal build -->
+    <string name="PersonalAboutDesc">Личная сборка oviron на базе Nagram XF: собственные исправления и обновления из релизов на GitHub. Не официальный релиз Nagram XF.</string>
+    <string name="PersonalAboutReleases">Релизы личной сборки</string>
+    <string name="PersonalAboutFork">Исходный код форка</string>
+    <string name="PersonalAboutBasedOn">Основано на Nagram XF</string>
+</resources>
