@@ -54,6 +54,14 @@ public class NekoAboutActivity extends BaseNekoSettingsActivity {
     private int datacenterStatusRow;
     private int linksShadowRow;
 
+    // Personal build links, shown when the GitHub releases updater is enabled
+    private int personalInfoShadowRow;
+    private int personalReleasesRow;
+    private int personalForkRow;
+
+    private static final String PERSONAL_FORK_URL = "https://github.com/oviron/NagramXF";
+    private static final String UPSTREAM_URL = "https://github.com/Keeperorowner/NagramXF";
+
     @Override
     protected void updateRows() {
         super.updateRows();
@@ -69,13 +77,30 @@ public class NekoAboutActivity extends BaseNekoSettingsActivity {
             sendLogsRow = -1;
             clearLogsRow = -1;
         }
-        donateInfoRow = addRow();
+        if (GitHubReleaseUpdater.isEnabled()) {
+            donateInfoRow = -1;
+            personalInfoShadowRow = addRow();
 
-        linksHeaderRow = addRow();
-        forkChannelRow = addRow();
-        xChannelRow = addRow();
-        channelTipsRow = addRow();
-        sourceCodeRow = addRow();
+            linksHeaderRow = addRow();
+            personalReleasesRow = addRow();
+            personalForkRow = addRow();
+            forkChannelRow = -1;
+            xChannelRow = -1;
+            channelTipsRow = -1;
+            // "Based on Nagram XF"
+            sourceCodeRow = addRow();
+        } else {
+            donateInfoRow = addRow();
+            personalInfoShadowRow = -1;
+
+            linksHeaderRow = addRow();
+            personalReleasesRow = -1;
+            personalForkRow = -1;
+            forkChannelRow = addRow();
+            xChannelRow = addRow();
+            channelTipsRow = addRow();
+            sourceCodeRow = addRow();
+        }
         datacenterStatusRow = addRow();
         linksShadowRow = addRow();
     }
@@ -101,6 +126,14 @@ public class NekoAboutActivity extends BaseNekoSettingsActivity {
         }
     }
 
+    private static String getPersonalReleasesUrl() {
+        return "https://github.com/" + BuildConfig.GITHUB_UPDATE_REPO + "/releases";
+    }
+
+    private static String getPersonalVersion() {
+        return "Nagram XF Personal " + (BuildConfig.GITHUB_RELEASE_TAG.isEmpty() ? BuildConfig.VERSION_NAME : BuildConfig.GITHUB_RELEASE_TAG);
+    }
+
     private String getSimpleVersion() {
         String versionName = BuildConfig.VERSION_NAME.split("-")[0];
         return "Nagram XF v" + versionName;
@@ -115,7 +148,7 @@ public class NekoAboutActivity extends BaseNekoSettingsActivity {
     @Override
     protected void onItemClick(View view, int position, float x, float y) {
         if (position == versionRow) {
-            Browser.openUrl(getParentActivity(), "https://github.com/Keeperorowner/NagramXF#readme");
+            Browser.openUrl(getParentActivity(), GitHubReleaseUpdater.isEnabled() ? getPersonalReleasesUrl() : "https://github.com/Keeperorowner/NagramXF#readme");
         } else if (position == updatesRow) {
             showUpdatesDialog();
         } else if (position == toggleLogsRow) {
@@ -145,35 +178,42 @@ public class NekoAboutActivity extends BaseNekoSettingsActivity {
             MessagesController.getInstance(currentAccount).openByUserName("NagramX", NekoAboutActivity.this, 1);
         } else if (position == channelTipsRow) {
             Browser.openUrl(getParentActivity(), "https://t.me/Nagram_XF_Chat");
+        } else if (position == personalReleasesRow) {
+            Browser.openUrl(getParentActivity(), getPersonalReleasesUrl());
+        } else if (position == personalForkRow) {
+            Browser.openUrl(getParentActivity(), PERSONAL_FORK_URL);
         } else if (position == sourceCodeRow) {
-            Browser.openUrl(getParentActivity(), "https://github.com/Keeperorowner/NagramXF");
+            Browser.openUrl(getParentActivity(), UPSTREAM_URL);
         } else if (position == datacenterStatusRow) {
             presentFragment(new DatacenterActivity(0));
         }
     }
 
     private void shiftRowsAfterLogsEnabled() {
-        donateInfoRow += 2;
-        linksHeaderRow += 2;
-        forkChannelRow += 2;
-        xChannelRow += 2;
-        channelTipsRow += 2;
-        sourceCodeRow += 2;
-        datacenterStatusRow += 2;
-        linksShadowRow += 2;
-        rowCount += 2;
+        shiftRowsAfterLogs(2);
     }
 
     private void shiftRowsAfterLogsDisabled() {
-        donateInfoRow -= 2;
-        linksHeaderRow -= 2;
-        forkChannelRow -= 2;
-        xChannelRow -= 2;
-        channelTipsRow -= 2;
-        sourceCodeRow -= 2;
-        datacenterStatusRow -= 2;
-        linksShadowRow -= 2;
-        rowCount -= 2;
+        shiftRowsAfterLogs(-2);
+    }
+
+    private void shiftRowsAfterLogs(int delta) {
+        donateInfoRow = shiftRow(donateInfoRow, delta);
+        personalInfoShadowRow = shiftRow(personalInfoShadowRow, delta);
+        linksHeaderRow = shiftRow(linksHeaderRow, delta);
+        personalReleasesRow = shiftRow(personalReleasesRow, delta);
+        personalForkRow = shiftRow(personalForkRow, delta);
+        forkChannelRow = shiftRow(forkChannelRow, delta);
+        xChannelRow = shiftRow(xChannelRow, delta);
+        channelTipsRow = shiftRow(channelTipsRow, delta);
+        sourceCodeRow = shiftRow(sourceCodeRow, delta);
+        datacenterStatusRow = shiftRow(datacenterStatusRow, delta);
+        linksShadowRow = shiftRow(linksShadowRow, delta);
+        rowCount += delta;
+    }
+
+    private static int shiftRow(int row, int delta) {
+        return row < 0 ? row : row + delta;
     }
 
     private void showUpdatesDialog() {
@@ -269,7 +309,11 @@ public class NekoAboutActivity extends BaseNekoSettingsActivity {
                     TextDetailSettingsCell detailCell = (TextDetailSettingsCell) holder.itemView;
                     if (position == versionRow) {
                         detailCell.setMultilineDetail(true);
-                        detailCell.setTextAndValue(getSimpleVersion(), getString(R.string.NaxAboutDesc), false);
+                        if (GitHubReleaseUpdater.isEnabled()) {
+                            detailCell.setTextAndValue(getPersonalVersion(), getString(R.string.PersonalAboutDesc), false);
+                        } else {
+                            detailCell.setTextAndValue(getSimpleVersion(), getString(R.string.NaxAboutDesc), false);
+                        }
                     }
                     break;
                 case TYPE_TEXT:
@@ -288,8 +332,16 @@ public class NekoAboutActivity extends BaseNekoSettingsActivity {
                         textCell.setTextAndValueAndIcon(getString(R.string.XChannel), "@NagramX", R.drawable.msg_channel, true);
                     } else if (position == channelTipsRow) {
                         textCell.setTextAndValueAndIcon(getString(R.string.OfficialGroupChat), "@NagramXF_Chat", R.drawable.msg_viewchats, true);
+                    } else if (position == personalReleasesRow) {
+                        textCell.setTextAndValueAndIcon(getString(R.string.PersonalAboutReleases), "GitHub", R.drawable.github_logo_white, true);
+                    } else if (position == personalForkRow) {
+                        textCell.setTextAndValueAndIcon(getString(R.string.PersonalAboutFork), "GitHub", R.drawable.github_logo_white, true);
                     } else if (position == sourceCodeRow) {
-                        textCell.setTextAndValueAndIcon(getString(R.string.SourceCode), "GitHub", R.drawable.github_logo_white, true);
+                        if (GitHubReleaseUpdater.isEnabled()) {
+                            textCell.setTextAndValueAndIcon(getString(R.string.PersonalAboutBasedOn), "Nagram XF", R.drawable.msg_link, true);
+                        } else {
+                            textCell.setTextAndValueAndIcon(getString(R.string.SourceCode), "GitHub", R.drawable.github_logo_white, true);
+                        }
                     } else if (position == datacenterStatusRow) {
                         textCell.setTextAndIcon(getString(R.string.DatacenterStatus), R.drawable.msg_info, false);
                     }
@@ -310,7 +362,7 @@ public class NekoAboutActivity extends BaseNekoSettingsActivity {
                 return TYPE_HEADER;
             } else if (position == versionRow) {
                 return TYPE_DETAIL_SETTINGS;
-            } else if (position == linksShadowRow) {
+            } else if (position == linksShadowRow || position == personalInfoShadowRow) {
                 return TYPE_SHADOW;
             } else if (position == donateInfoRow) {
                 return TYPE_INFO_PRIVACY;

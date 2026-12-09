@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- About screen of the personal build -->
+    <string name="PersonalAboutDesc">Personal build by oviron based on Nagram XF, with its own fixes and updates from GitHub releases. Not an official Nagram XF release.</string>
+    <string name="PersonalAboutReleases">Personal build releases</string>
+    <string name="PersonalAboutFork">Fork source code</string>
+    <string name="PersonalAboutBasedOn">Based on Nagram XF</string>
+</resources>
