@@ -91,15 +91,6 @@ public class UnifiedPushService extends PushService {
         return TextUtils.isEmpty(value) ? null : Base64.decode(value, Base64.DEFAULT);
     }
 
-    public static synchronized void saveWebPushKeys() {
-        if (webPushPrivateKey == null || webPushPublicKey == null || webPushAuthSecret == null) {
-            return;
-        }
-        NaConfig.INSTANCE.getPushServiceTypeUnifiedWebPushPrivateKey().setConfigString(Base64.encodeToString(webPushPrivateKey, Base64.DEFAULT));
-        NaConfig.INSTANCE.getPushServiceTypeUnifiedWebPushPublicKey().setConfigString(Base64.encodeToString(webPushPublicKey, Base64.DEFAULT));
-        NaConfig.INSTANCE.getPushServiceTypeUnifiedWebPushAuthSecret().setConfigString(Base64.encodeToString(webPushAuthSecret, Base64.DEFAULT));
-    }
-
     public static synchronized boolean ensureWebPushKeys() {
         loadWebPushKeys();
         if (webPushPrivateKey != null && webPushPublicKey != null && webPushAuthSecret != null) {
@@ -111,16 +102,32 @@ public class UnifiedPushService extends PushService {
             java.security.KeyPair keyPair = kpg.generateKeyPair();
             java.security.interfaces.ECPublicKey ecPub = (java.security.interfaces.ECPublicKey) keyPair.getPublic();
 
-            webPushPublicKey = WebPushDecryptor.extractRawPublicKey(ecPub);
-            webPushPrivateKey = keyPair.getPrivate().getEncoded(); // PKCS#8
+            byte[] pub = WebPushDecryptor.extractRawPublicKey(ecPub);
+            byte[] priv = keyPair.getPrivate().getEncoded(); // PKCS#8
             byte[] secret = new byte[16];
             new java.security.SecureRandom().nextBytes(secret);
+            String privValue = Base64.encodeToString(priv, Base64.DEFAULT);
+            String pubValue = Base64.encodeToString(pub, Base64.DEFAULT);
+            String secretValue = Base64.encodeToString(secret, Base64.DEFAULT);
+            // All three on disk before a token is registered with them, so pushes still decrypt after a restart
+            if (!NaConfig.INSTANCE.getPreferences().edit()
+                    .putString(NaConfig.INSTANCE.getPushServiceTypeUnifiedWebPushPrivateKey().getKey(), privValue)
+                    .putString(NaConfig.INSTANCE.getPushServiceTypeUnifiedWebPushPublicKey().getKey(), pubValue)
+                    .putString(NaConfig.INSTANCE.getPushServiceTypeUnifiedWebPushAuthSecret().getKey(), secretValue)
+                    .commit()) {
+                FileLog.e("Failed to save the Web Push keys");
+                return false;
+            }
+            NaConfig.INSTANCE.getPushServiceTypeUnifiedWebPushPrivateKey().setConfigString(privValue);
+            NaConfig.INSTANCE.getPushServiceTypeUnifiedWebPushPublicKey().setConfigString(pubValue);
+            NaConfig.INSTANCE.getPushServiceTypeUnifiedWebPushAuthSecret().setConfigString(secretValue);
+            webPushPrivateKey = priv;
+            webPushPublicKey = pub;
             webPushAuthSecret = secret;
         } catch (Exception e) {
             FileLog.e(e);
             return false;
         }
-        saveWebPushKeys();
         return true;
     }
 
