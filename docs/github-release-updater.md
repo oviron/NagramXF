@@ -3,9 +3,14 @@
 Builds can update themselves from the GitHub releases of a repository instead of the Telegram update channel. The
 feature is off unless the build sets `GITHUB_UPDATE_REPO`; builds without it behave exactly as before.
 
-When enabled, the app checks `https://api.github.com/repos/<repo>/releases/latest` once a day (can be turned off in
-**About → Updates**) and on demand (**Check for updates**), downloads the APK that fits the device, verifies it and
-installs it with `PackageInstaller`. The Telegram channel updater is not used in such builds.
+When enabled, the app checks `https://api.github.com/repos/<repo>/releases/latest` once a day and on demand, downloads
+the APK that fits the device, verifies it and installs it with `PackageInstaller`. The Telegram channel updater is not
+used in such builds.
+
+The update row at the top of the Nagram settings shows the installed version and the state of the updater (a known
+newer release, download progress, the last error). A tap installs a known update right away, or checks and offers what
+it finds; a long press turns the daily check on or off. A newer release found by the daily check is offered in a
+dialog the next time the app is in the foreground, and stays in the row after **Later**.
 
 ## Build properties
 
