@@ -14,10 +14,14 @@
     <string name="GitHubUpdateCheckFailed">Could not check for updates: %1$s</string>
     <string name="GitHubUpdateFailed">Update failed: %1$s</string>
     <string name="GitHubUpdateCancelled">Update cancelled</string>
-    <string name="GitHubUpdateNoVersionCode">The release does not declare a single versionCode</string>
+    <string name="GitHubUpdateNoVersionCode">The release manifest does not declare a valid versionCode</string>
+    <string name="GitHubUpdateNoManifest">The latest release has no %1$s</string>
+    <string name="GitHubUpdateBadManifest">The %1$s of the latest release is invalid</string>
+    <string name="GitHubUpdateRateLimit">GitHub refused the request (rate limit), try again later</string>
+    <string name="GitHubUpdateRateLimitUntil">GitHub refused the request (rate limit), try again after %1$s</string>
     <string name="GitHubUpdateNoApk">The release has no APK for this device</string>
     <string name="GitHubUpdateAmbiguousApk">The release has several APKs that fit this device</string>
-    <string name="GitHubUpdateNoChecksum">The release has no usable SHA256SUMS entry for the APK</string>
+    <string name="GitHubUpdateNoChecksum">The release manifest has no usable SHA-256 digest for the APK</string>
     <string name="GitHubUpdateChecksumMismatch">Checksum mismatch, the download was discarded</string>
     <string name="GitHubUpdateBadApk">The downloaded APK does not fit this app (%1$s)</string>
     <string name="GitHubUpdateAutoCheck">Check automatically every 24 hours</string>
