@@ -41,51 +41,68 @@ public class GitHubReleaseLogicTest {
     }
 
     @Test
-    public void parsesVersionCodeLineFromReleaseNotes() {
-        String body = "Telegram 13.4.4 (7407)\r\nSome notes\r\nversionCode 100116\r\n";
-        assertEquals(Long.valueOf(100116L), GitHubReleaseLogic.parseReleaseVersionCode(body));
-        assertEquals(Long.valueOf(1256L), GitHubReleaseLogic.parseReleaseVersionCode("versionCode 1256"));
-        assertEquals(Long.valueOf(1256L), GitHubReleaseLogic.parseReleaseVersionCode("versionCode 1256\nversionCode 1256"));
+    public void onlyJsonIntegersAreNumbers() {
+        assertEquals(100161L, GitHubReleaseLogic.exactLong(100161));
+        assertEquals(9999999999L, GitHubReleaseLogic.exactLong(9999999999L));
+        assertEquals(0L, GitHubReleaseLogic.exactLong(100161.9));
+        assertEquals(0L, GitHubReleaseLogic.exactLong("100161"));
+        assertEquals(0L, GitHubReleaseLogic.exactLong(null));
     }
 
     @Test
-    public void missingMalformedOrConflictingVersionCodeIsNull() {
-        assertNull(GitHubReleaseLogic.parseReleaseVersionCode(null));
-        assertNull(GitHubReleaseLogic.parseReleaseVersionCode("Telegram 13.4.4 (7407)"));
-        assertNull(GitHubReleaseLogic.parseReleaseVersionCode("see versionCode 100116 below"));
-        assertNull(GitHubReleaseLogic.parseReleaseVersionCode("versionCode abc"));
-        assertNull(GitHubReleaseLogic.parseReleaseVersionCode("versionCode 0"));
-        assertNull(GitHubReleaseLogic.parseReleaseVersionCode("versionCode 9999999999"));
-        assertNull(GitHubReleaseLogic.parseReleaseVersionCode("versionCode 1258\nversionCode 10000000000"));
-        assertNull(GitHubReleaseLogic.parseReleaseVersionCode("versionCode 99999999999999999999"));
-        assertNull(GitHubReleaseLogic.parseReleaseVersionCode("versionCode 1256\nversionCode 1257"));
+    public void versionCodeRange() {
+        assertEquals(Long.valueOf(100161L), GitHubReleaseLogic.validVersionCode(100161));
+        assertNull(GitHubReleaseLogic.validVersionCode(0));
+        assertNull(GitHubReleaseLogic.validVersionCode(-5));
+        assertNull(GitHubReleaseLogic.validVersionCode(9999999999L));
     }
 
     @Test
-    public void findsSha256InTextAndBinaryMode() {
-        String text = HASH_A + "  NagramXF-13.4.4-g85f9b4-100116-arm64-v8a.apk\r\n"
-                + HASH_B + " *other file.apk\n"
-                + "# comment\n"
-                + "\n"
-                + "nothex  broken.apk\n"
-                + HASH_A + "  ./prefixed.apk\n";
-        assertEquals(HASH_A, GitHubReleaseLogic.findSha256(text, "NagramXF-13.4.4-g85f9b4-100116-arm64-v8a.apk"));
-        assertEquals(HASH_B.toLowerCase(), GitHubReleaseLogic.findSha256(text, "other file.apk"));
-        assertEquals(HASH_A, GitHubReleaseLogic.findSha256(text, "prefixed.apk"));
-        assertNull(GitHubReleaseLogic.findSha256(text, "broken.apk"));
-        assertNull(GitHubReleaseLogic.findSha256(text, "missing.apk"));
-        assertNull(GitHubReleaseLogic.findSha256(null, "missing.apk"));
-        assertNull(GitHubReleaseLogic.findSha256("", "missing.apk"));
+    public void validatesTagsAndAssetNames() {
+        assertTrue(GitHubReleaseLogic.isValidTag("13.4.6-g434028"));
+        assertTrue(GitHubReleaseLogic.isValidTag("v13.4.4(1255)"));
+        assertFalse(GitHubReleaseLogic.isValidTag(""));
+        assertFalse(GitHubReleaseLogic.isValidTag(null));
+        assertFalse(GitHubReleaseLogic.isValidTag(".."));
+        assertFalse(GitHubReleaseLogic.isValidTag("a/b"));
+        assertFalse(GitHubReleaseLogic.isValidTag("a b"));
+        assertFalse(GitHubReleaseLogic.isValidTag("a?b"));
+        assertFalse(GitHubReleaseLogic.isValidTag("a%2Fb"));
+        assertTrue(GitHubReleaseLogic.isValidAssetName("NagramXF-13.4.6-g434028-100161-arm64-v8a.apk"));
+        assertFalse(GitHubReleaseLogic.isValidAssetName("NagramXF(1255).apk"));
+        assertFalse(GitHubReleaseLogic.isValidAssetName("../x.apk"));
+        assertFalse(GitHubReleaseLogic.isValidAssetName(".."));
+        assertFalse(GitHubReleaseLogic.isValidAssetName(""));
+        assertFalse(GitHubReleaseLogic.isValidAssetName(null));
     }
 
     @Test
-    public void sameDigestListedTwiceIsAccepted() {
-        assertEquals(HASH_A, GitHubReleaseLogic.findSha256(HASH_A + "  a.apk\n" + HASH_A.toUpperCase() + " *a.apk\n", "a.apk"));
+    public void normalizesSha256() {
+        assertEquals(HASH_A, GitHubReleaseLogic.normalizeSha256(HASH_A));
+        assertEquals(HASH_B.toLowerCase(), GitHubReleaseLogic.normalizeSha256(HASH_B));
+        assertNull(GitHubReleaseLogic.normalizeSha256(HASH_A.substring(1)));
+        assertNull(GitHubReleaseLogic.normalizeSha256(HASH_A + "0"));
+        assertNull(GitHubReleaseLogic.normalizeSha256("z" + HASH_A.substring(1)));
+        assertNull(GitHubReleaseLogic.normalizeSha256(null));
     }
 
-    @Test(expected = IllegalArgumentException.class)
-    public void conflictingDigestsAreRejected() {
-        GitHubReleaseLogic.findSha256(HASH_A + "  a.apk\n" + HASH_B + "  a.apk\n", "a.apk");
+    @Test
+    public void tellsRateLimitsFromOtherRefusals() {
+        long now = 1_797_244_953_000L;
+        assertEquals(GitHubReleaseLogic.NOT_RATE_LIMITED, GitHubReleaseLogic.rateLimitRetryAt(403, null, null, null, now));
+        assertEquals(GitHubReleaseLogic.NOT_RATE_LIMITED, GitHubReleaseLogic.rateLimitRetryAt(403, null, "12", "1797248000", now));
+        assertEquals(GitHubReleaseLogic.NOT_RATE_LIMITED, GitHubReleaseLogic.rateLimitRetryAt(404, "60", "0", null, now));
+        assertEquals(GitHubReleaseLogic.NOT_RATE_LIMITED, GitHubReleaseLogic.rateLimitRetryAt(500, null, null, null, now));
+        // The response seen on the shared VPN exit: core limit exhausted until the reset time.
+        assertEquals(1_797_248_000_000L, GitHubReleaseLogic.rateLimitRetryAt(403, null, "0", "1797248000", now));
+        assertEquals(now + 60_000, GitHubReleaseLogic.rateLimitRetryAt(403, "60", null, null, now));
+        assertEquals(now + 120_000, GitHubReleaseLogic.rateLimitRetryAt(429, " 120 ", null, null, now));
+        assertEquals(1_797_248_000_000L, GitHubReleaseLogic.rateLimitRetryAt(429, "60", "0", "1797248000", now));
+        assertEquals(1_797_244_960_000L, GitHubReleaseLogic.rateLimitRetryAt(429, "Mon, 14 Dec 2026 10:42:40 GMT", null, null, now));
+        assertEquals(GitHubReleaseLogic.RETRY_TIME_UNKNOWN, GitHubReleaseLogic.rateLimitRetryAt(429, null, null, null, now));
+        assertEquals(GitHubReleaseLogic.RETRY_TIME_UNKNOWN, GitHubReleaseLogic.rateLimitRetryAt(429, "soon", null, null, now));
+        assertEquals(GitHubReleaseLogic.RETRY_TIME_UNKNOWN, GitHubReleaseLogic.rateLimitRetryAt(403, null, "0", "1700000000", now));
+        assertEquals(GitHubReleaseLogic.RETRY_TIME_UNKNOWN, GitHubReleaseLogic.rateLimitRetryAt(403, null, "0", "x", now));
     }
 
     @Test

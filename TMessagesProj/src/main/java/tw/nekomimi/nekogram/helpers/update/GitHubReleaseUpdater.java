@@ -16,6 +16,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.text.format.DateUtils;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
@@ -24,6 +25,7 @@ import androidx.lifecycle.LifecycleEventObserver;
 import androidx.lifecycle.LifecycleOwner;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
@@ -51,6 +53,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -60,9 +63,12 @@ import java.util.concurrent.Executors;
 import tw.nekomimi.nekogram.helpers.remote.UpdateHelper;
 
 /**
- * Optional updater from the GitHub releases of {@link BuildConfig#GITHUB_UPDATE_REPO}: checks the latest release,
- * downloads the APK for this device, verifies it against the release SHA256SUMS, the installed package name,
- * version code and signing certificates, and installs it with {@link PackageInstaller}.
+ * Optional updater from the GitHub releases of {@link BuildConfig#GITHUB_UPDATE_REPO}: reads the manifest of the
+ * latest release, downloads the APK for this device, verifies it against the digest from the manifest, the installed
+ * package name, version code and signing certificates, and installs it with {@link PackageInstaller}.
+ * <p>
+ * Only github.com release download URLs are used, never the REST API: anonymous API requests are limited to 60 an
+ * hour per IP address, which a shared VPN or NAT exit exhausts on its own.
  * <p>
  * Disabled (and the Telegram channel updater used instead) unless the build sets GITHUB_UPDATE_REPO, see
  * docs/github-release-updater.md.
@@ -83,8 +89,9 @@ public final class GitHubReleaseUpdater {
     private static final String KEY_AVAILABLE_TAG = "available_tag";
     private static final String KEY_AVAILABLE_CODE = "available_code";
     private static final String DIR = "github_update";
-    private static final int MAX_JSON_BYTES = 2 * 1024 * 1024;
-    private static final int MAX_SUMS_BYTES = 64 * 1024;
+    private static final int MAX_JSON_BYTES = 256 * 1024;
+    /** The automatic check never waits longer than this for a rate limit to reset. */
+    private static final long MAX_RATE_LIMIT_WAIT_MS = AUTO_CHECK_INTERVAL_MS;
     private static final long MAX_APK_BYTES = 512L * 1024 * 1024;
     private static final int MAX_REDIRECTS = 5;
 
@@ -420,14 +427,19 @@ public final class GitHubReleaseUpdater {
         executor.execute(() -> {
             Release release = null;
             String error = null;
+            long retry = GitHubReleaseLogic.NOT_RATE_LIMITED;
             try {
                 release = fetchLatestRelease();
             } catch (Exception e) {
                 FileLog.e(e);
                 error = describe(e);
+                if (e instanceof HttpStatusException) {
+                    retry = ((HttpStatusException) e).retryAtMs;
+                }
             }
             final Release result = release;
             final String failure = error;
+            final long retryAt = retry;
             AndroidUtilities.runOnUIThread(() -> {
                 checking = false;
                 boolean manual = force || manualCheckWaiting;
@@ -439,11 +451,11 @@ public final class GitHubReleaseUpdater {
                 LaunchActivity target = manual ? liveActivity(activity) : (LaunchActivity) foregroundActivity();
                 long now = System.currentTimeMillis();
                 // After a failure or an unusable release the automatic check retries in an hour instead of on every
-                // resume or only the next day. A newer release that cannot be offered now is checked again on the
-                // next resume.
+                // resume or only the next day, after a rate limit not before it resets. A newer release that cannot
+                // be offered now is checked again on the next resume.
                 boolean ok = failure == null && result.problem == null;
                 if (!ok) {
-                    prefs().edit().putLong(KEY_LAST_CHECK, now - AUTO_CHECK_INTERVAL_MS + RETRY_AFTER_FAILURE_MS).apply();
+                    prefs().edit().putLong(KEY_LAST_CHECK, retryTime(now, retryAt) - AUTO_CHECK_INTERVAL_MS).apply();
                 } else if (!result.newer || target != null) {
                     prefs().edit().putLong(KEY_LAST_CHECK, now).apply();
                 }
@@ -451,6 +463,25 @@ public final class GitHubReleaseUpdater {
                 notifyState();
             });
         });
+    }
+
+    /**
+     * When the automatic check may run again after a failure: in an hour, or after a rate limit resets (at most a day).
+     */
+    private static long retryTime(long now, long retryAt) {
+        return Math.max(now + RETRY_AFTER_FAILURE_MS, Math.min(retryAt, now + MAX_RATE_LIMIT_WAIT_MS));
+    }
+
+    /**
+     * Makes the next automatic check due no earlier than {@code atMs}; a later deadline is kept.
+     */
+    private static void postponeAutoCheck(long atMs) {
+        long last = prefs().getLong(KEY_LAST_CHECK, 0);
+        long due = last + AUTO_CHECK_INTERVAL_MS;
+        long now = System.currentTimeMillis();
+        if (last > now || due < atMs) {
+            prefs().edit().putLong(KEY_LAST_CHECK, atMs - AUTO_CHECK_INTERVAL_MS).apply();
+        }
     }
 
     private void onCheckResult(LaunchActivity activity, int mode, Release release, String error) {
@@ -521,17 +552,34 @@ public final class GitHubReleaseUpdater {
      * Runs on the worker thread.
      */
     private static Release fetchLatestRelease() throws Exception {
-        String url = "https://api.github.com/repos/" + BuildConfig.GITHUB_UPDATE_REPO + "/releases/latest";
-        JSONObject json = new JSONObject(new String(httpGet(url, "application/vnd.github+json", MAX_JSON_BYTES), StandardCharsets.UTF_8));
-        Release release = new Release();
-        release.tag = json.optString("tag_name", "");
-        release.body = json.optString("body", "");
-        if (TextUtils.isEmpty(release.tag)) {
-            throw new IOException("release has no tag");
+        // releases/latest/download redirects to the asset of the latest release (drafts and prereleases excluded),
+        // served by github.com and its CDN without the API rate limit.
+        String base = "https://github.com/" + BuildConfig.GITHUB_UPDATE_REPO + "/releases";
+        byte[] bytes;
+        try {
+            bytes = httpGet(base + "/latest/download/" + GitHubReleaseLogic.MANIFEST, "application/json, application/octet-stream", MAX_JSON_BYTES);
+        } catch (HttpStatusException e) {
+            if (e.code == HttpURLConnection.HTTP_NOT_FOUND) {
+                throw new UpdateException(formatString(R.string.GitHubUpdateNoManifest, GitHubReleaseLogic.MANIFEST));
+            }
+            throw e;
         }
-        release.versionCode = GitHubReleaseLogic.parseReleaseVersionCode(release.body);
+        JSONObject json;
+        try {
+            json = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+        } catch (JSONException | StackOverflowError e) {
+            // A deeply nested document overflows the recursive parser.
+            throw new UpdateException(formatString(R.string.GitHubUpdateBadManifest, GitHubReleaseLogic.MANIFEST));
+        }
+        Release release = new Release();
+        release.tag = json.optString("tag", "");
+        release.body = json.optString("notes", "");
+        if (!GitHubReleaseLogic.isValidTag(release.tag)) {
+            throw new UpdateException(formatString(R.string.GitHubUpdateBadManifest, GitHubReleaseLogic.MANIFEST));
+        }
+        release.versionCode = GitHubReleaseLogic.validVersionCode(GitHubReleaseLogic.exactLong(json.opt("versionCode")));
         if (release.versionCode == null) {
-            // Missing or conflicting version metadata makes the release unusable, whatever it contains.
+            // Missing version metadata makes the release unusable, whatever it contains.
             release.problem = getString(R.string.GitHubUpdateNoVersionCode);
             return release;
         }
@@ -539,61 +587,47 @@ public final class GitHubReleaseUpdater {
         if (!release.newer) {
             return release;
         }
-        JSONArray assets = json.optJSONArray("assets");
+        JSONArray apks = json.optJSONArray("apks");
         List<String> names = new ArrayList<>();
         List<JSONObject> objects = new ArrayList<>();
-        if (assets != null) {
-            for (int i = 0; i < assets.length(); i++) {
-                JSONObject asset = assets.optJSONObject(i);
-                if (asset == null) {
+        if (apks != null) {
+            for (int i = 0; i < apks.length(); i++) {
+                JSONObject apk = apks.optJSONObject(i);
+                if (apk == null) {
                     continue;
                 }
-                names.add(asset.optString("name", ""));
-                objects.add(asset);
+                names.add(apk.optString("name", ""));
+                objects.add(apk);
             }
         }
         GitHubReleaseLogic.ApkChoice choice = GitHubReleaseLogic.selectApkAsset(names, Build.SUPPORTED_ABIS, BuildConfig.GITHUB_UPDATE_ASSET_FILTER);
-        String sumsUrl = null;
+        JSONObject chosen = null;
         for (int i = 0; i < names.size(); i++) {
-            JSONObject asset = objects.get(i);
-            String name = names.get(i);
-            if (name.equals(choice.name)) {
-                release.apkName = name;
-                release.apkUrl = asset.optString("browser_download_url", null);
-                // -1 (unknown) only when GitHub omits the size; a reported nonpositive size is invalid.
-                release.apkSize = asset.has("size") ? Math.max(0, asset.optLong("size", 0)) : -1;
-            } else if (name.equals(GitHubReleaseLogic.SHA256SUMS)) {
-                sumsUrl = asset.optString("browser_download_url", null);
+            if (names.get(i).equals(choice.name)) {
+                if (chosen != null) {
+                    // The same name listed twice: the manifest does not say which entry is right.
+                    release.problem = getString(R.string.GitHubUpdateAmbiguousApk);
+                    return release;
+                }
+                chosen = objects.get(i);
             }
         }
         if (choice.ambiguous) {
             release.problem = getString(R.string.GitHubUpdateAmbiguousApk);
-        } else if (release.apkUrl == null) {
+        } else if (chosen == null) {
             release.problem = getString(R.string.GitHubUpdateNoApk);
-        } else if (release.apkSize == 0 || release.apkSize > MAX_APK_BYTES) {
-            // -1: GitHub did not report the size; the fixed cap applies to the download then.
-            release.problem = formatString(R.string.GitHubUpdateBadApk, "size " + release.apkSize);
-        } else if (sumsUrl == null) {
-            release.problem = getString(R.string.GitHubUpdateNoChecksum);
+        } else if (!GitHubReleaseLogic.isValidAssetName(choice.name)) {
+            release.problem = formatString(R.string.GitHubUpdateBadManifest, GitHubReleaseLogic.MANIFEST);
         } else {
-            // Resolved before offering the update, so a release without a usable checksum is never offered.
-            String sums = null;
-            try {
-                sums = new String(httpGet(sumsUrl, "application/octet-stream", MAX_SUMS_BYTES), StandardCharsets.UTF_8);
-            } catch (Exception e) {
-                // Keeps the identity of the release, which tells whether an earlier offer still applies.
-                FileLog.e(e);
-                release.problem = describe(e);
-            }
-            if (sums != null) {
-                try {
-                    release.sha256 = GitHubReleaseLogic.findSha256(sums, release.apkName);
-                } catch (IllegalArgumentException e) {
-                    release.sha256 = null;
-                }
-                if (release.sha256 == null) {
-                    release.problem = getString(R.string.GitHubUpdateNoChecksum);
-                }
+            release.apkName = choice.name;
+            release.apkUrl = base + "/download/" + Uri.encode(release.tag) + "/" + release.apkName;
+            release.apkSize = GitHubReleaseLogic.exactLong(chosen.opt("size"));
+            Object sha256 = chosen.opt("sha256");
+            release.sha256 = sha256 instanceof String ? GitHubReleaseLogic.normalizeSha256((String) sha256) : null;
+            if (release.apkSize <= 0 || release.apkSize > MAX_APK_BYTES) {
+                release.problem = formatString(R.string.GitHubUpdateBadApk, "size " + release.apkSize);
+            } else if (release.sha256 == null) {
+                release.problem = getString(R.string.GitHubUpdateNoChecksum);
             }
         }
         return release;
@@ -679,6 +713,11 @@ public final class GitHubReleaseUpdater {
                 if (!download.cancelled) {
                     FileLog.e(e);
                     error = describe(e);
+                    if (e instanceof HttpStatusException && ((HttpStatusException) e).retryAtMs != GitHubReleaseLogic.NOT_RATE_LIMITED) {
+                        // A rate-limited download: the automatic check would hit the same limit before then.
+                        long next = retryTime(System.currentTimeMillis(), ((HttpStatusException) e).retryAtMs);
+                        AndroidUtilities.runOnUIThread(() -> postponeAutoCheck(next));
+                    }
                 }
             } finally {
                 // The session holds its own copy once written; nothing is kept on failure or cancellation.
@@ -736,7 +775,7 @@ public final class GitHubReleaseUpdater {
         }
         File part = new File(dir, "update.apk.part");
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        // The exact asset size when GitHub reports it (checked when offering the release), the fixed cap otherwise.
+        // The exact size from the manifest, checked when offering the release.
         long limit = release.apkSize > 0 ? release.apkSize : MAX_APK_BYTES;
         long received = 0;
         HttpURLConnection connection = connect(release.apkUrl, "application/octet-stream", download);
@@ -1253,12 +1292,16 @@ public final class GitHubReleaseUpdater {
                 return connection;
             }
             String location = connection.getHeaderField("Location");
-            connection.disconnect();
             boolean redirect = code == HttpURLConnection.HTTP_MOVED_PERM || code == HttpURLConnection.HTTP_MOVED_TEMP
                     || code == HttpURLConnection.HTTP_SEE_OTHER || code == 307 || code == 308;
             if (!redirect || location == null) {
-                throw new IOException("HTTP " + code);
+                long retryAt = GitHubReleaseLogic.rateLimitRetryAt(code, connection.getHeaderField("Retry-After"),
+                        connection.getHeaderField("x-ratelimit-remaining"), connection.getHeaderField("x-ratelimit-reset"),
+                        System.currentTimeMillis());
+                connection.disconnect();
+                throw new HttpStatusException(code, retryAt);
             }
+            connection.disconnect();
             url = new URL(new URL(url), location).toString();
         }
         throw new IOException("too many redirects");
@@ -1300,6 +1343,18 @@ public final class GitHubReleaseUpdater {
     private static String describe(Exception e) {
         if (e instanceof UpdateException) {
             return e.getMessage();
+        }
+        if (e instanceof HttpStatusException) {
+            long retryAt = ((HttpStatusException) e).retryAtMs;
+            if (retryAt > 0) {
+                java.text.DateFormat format = DateUtils.isToday(retryAt)
+                        ? android.text.format.DateFormat.getTimeFormat(ApplicationLoader.applicationContext)
+                        : java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT);
+                return formatString(R.string.GitHubUpdateRateLimitUntil, format.format(new Date(retryAt)));
+            }
+            if (retryAt == GitHubReleaseLogic.RETRY_TIME_UNKNOWN) {
+                return getString(R.string.GitHubUpdateRateLimit);
+            }
         }
         String message = e.getMessage();
         return TextUtils.isEmpty(message) ? e.getClass().getSimpleName() : message;
@@ -1388,6 +1443,21 @@ public final class GitHubReleaseUpdater {
             if (cancelled) {
                 throw new InterruptedIOException("cancelled");
             }
+        }
+    }
+
+    /**
+     * A final response other than 200 or a redirect.
+     */
+    private static final class HttpStatusException extends IOException {
+        final int code;
+        /** {@link GitHubReleaseLogic#rateLimitRetryAt} of the response. */
+        final long retryAtMs;
+
+        HttpStatusException(int code, long retryAtMs) {
+            super("HTTP " + code);
+            this.code = code;
+            this.retryAtMs = retryAtMs;
         }
     }
 

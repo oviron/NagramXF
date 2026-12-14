@@ -1,9 +1,12 @@
 package tw.nekomimi.nekogram.helpers.update;
 
+import java.text.ParsePosition;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
-import java.util.regex.Matcher;
+import java.util.TimeZone;
 import java.util.regex.Pattern;
 
 /**
@@ -11,18 +14,27 @@ import java.util.regex.Pattern;
  */
 public final class GitHubReleaseLogic {
 
-    public static final String SHA256SUMS = "SHA256SUMS";
+    /**
+     * Manifest asset of every release, read through {@code releases/latest/download/}.
+     */
+    public static final String MANIFEST = "update.json";
+
+    /** Result of {@link #rateLimitRetryAt}: the response is not a rate limit. */
+    public static final long NOT_RATE_LIMITED = -1;
+    /** Result of {@link #rateLimitRetryAt}: a rate limit without a usable retry time. */
+    public static final long RETRY_TIME_UNKNOWN = 0;
 
     private static final Pattern REPO = Pattern.compile("[A-Za-z0-9-]+/[A-Za-z0-9._-]+");
-    private static final Pattern VERSION_CODE_LINE = Pattern.compile("(?m)^versionCode[ \\t]+(\\d+)[ \\t]*\\r?$");
-    private static final Pattern SUMS_LINE = Pattern.compile("^([0-9a-fA-F]{64}) [ *](.+)$");
+    private static final Pattern ASSET_NAME = Pattern.compile("[A-Za-z0-9._-]+");
+    private static final Pattern SHA256 = Pattern.compile("[0-9a-fA-F]{64}");
+    private static final Pattern DIGITS = Pattern.compile("\\d{1,12}");
     private static final String[] KNOWN_ABIS = {"arm64-v8a", "armeabi-v7a", "x86_64", "x86"};
 
     private GitHubReleaseLogic() {
     }
 
     /**
-     * {@code owner/repo} as accepted by the GitHub REST API path; {@code .} and {@code ..} are rejected.
+     * {@code owner/repo} as used in GitHub URL paths; {@code .} and {@code ..} are rejected.
      */
     public static boolean isValidRepo(String repo) {
         if (repo == null || !REPO.matcher(repo).matches()) {
@@ -33,33 +45,86 @@ public final class GitHubReleaseLogic {
     }
 
     /**
-     * Extracts the version code from a line {@code versionCode N} of the release notes.
+     * A JSON integer as parsed by {@code org.json} ({@link Integer} or {@link Long}); strings and fractions are not
+     * coerced.
      *
-     * @return the version code, or null when there is no such line, the number is out of range, or the notes declare
-     * several different version codes
+     * @return the value, or 0 when it is not an integer
      */
-    public static Long parseReleaseVersionCode(String body) {
-        if (body == null) {
-            return null;
+    public static long exactLong(Object value) {
+        return value instanceof Integer || value instanceof Long ? ((Number) value).longValue() : 0;
+    }
+
+    /**
+     * The version code declared by the manifest, or null when it is missing or out of range.
+     */
+    public static Long validVersionCode(long code) {
+        return code > 0 && code <= Integer.MAX_VALUE ? code : null;
+    }
+
+    /**
+     * A release tag the manifest may declare: non-empty, at most 128 characters, no whitespace or control characters
+     * and no characters that would change the meaning of the download URL path.
+     */
+    public static boolean isValidTag(String tag) {
+        if (tag == null || tag.isEmpty() || tag.length() > 128 || tag.equals(".") || tag.equals("..")) {
+            return false;
         }
-        Matcher m = VERSION_CODE_LINE.matcher(body);
-        Long result = null;
-        while (m.find()) {
-            long code;
-            try {
-                code = Long.parseLong(m.group(1));
-            } catch (NumberFormatException e) {
-                return null;
+        for (int i = 0; i < tag.length(); i++) {
+            char c = tag.charAt(i);
+            if (c <= ' ' || c == 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' || c == '%') {
+                return false;
             }
-            if (code <= 0 || code > Integer.MAX_VALUE) {
-                return null;
-            }
-            if (result != null && result != code) {
-                return null;
-            }
-            result = code;
         }
-        return result;
+        return true;
+    }
+
+    /**
+     * An asset name usable as is in a download URL: {@code [A-Za-z0-9._-]}, not {@code .} or {@code ..}.
+     */
+    public static boolean isValidAssetName(String name) {
+        return name != null && ASSET_NAME.matcher(name).matches() && !name.equals(".") && !name.equals("..");
+    }
+
+    /**
+     * @return the lowercase digest, or null when {@code hex} is not a SHA-256 digest
+     */
+    public static String normalizeSha256(String hex) {
+        return hex != null && SHA256.matcher(hex).matches() ? hex.toLowerCase(Locale.ROOT) : null;
+    }
+
+    /**
+     * Tells a rate limit from other refusals and when to retry.
+     *
+     * @param code       HTTP status
+     * @param retryAfter {@code Retry-After} header: seconds or an HTTP date
+     * @param remaining  {@code x-ratelimit-remaining} header
+     * @param reset      {@code x-ratelimit-reset} header: epoch seconds
+     * @return {@link #NOT_RATE_LIMITED}; {@link #RETRY_TIME_UNKNOWN}; or the epoch milliseconds after which a retry
+     * may succeed (the later of the two headers)
+     */
+    public static long rateLimitRetryAt(int code, String retryAfter, String remaining, String reset, long nowMs) {
+        retryAfter = retryAfter == null ? null : retryAfter.trim();
+        boolean exhausted = remaining != null && remaining.trim().equals("0");
+        if (code != 429 && !(code == 403 && (exhausted || (retryAfter != null && !retryAfter.isEmpty())))) {
+            return NOT_RATE_LIMITED;
+        }
+        long at = RETRY_TIME_UNKNOWN;
+        if (retryAfter != null && !retryAfter.isEmpty()) {
+            if (DIGITS.matcher(retryAfter).matches()) {
+                at = nowMs + Long.parseLong(retryAfter) * 1000;
+            } else {
+                SimpleDateFormat format = new SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US);
+                format.setTimeZone(TimeZone.getTimeZone("GMT"));
+                Date date = format.parse(retryAfter, new ParsePosition(0));
+                if (date != null) {
+                    at = date.getTime();
+                }
+            }
+        }
+        if (exhausted && reset != null && DIGITS.matcher(reset.trim()).matches()) {
+            at = Math.max(at, Long.parseLong(reset.trim()) * 1000);
+        }
+        return at > nowMs ? at : RETRY_TIME_UNKNOWN;
     }
 
     /**
@@ -199,40 +264,6 @@ public final class GitHubReleaseLogic {
 
     private static boolean isTokenChar(char c) {
         return Character.isLetterOrDigit(c) || c == '_';
-    }
-
-    /**
-     * Finds the digest of {@code fileName} in {@code sha256sum} output ({@code <64 hex><space><space|*><name>} per
-     * line; malformed lines are skipped).
-     *
-     * @return the lowercase hex digest, or null when the file is not listed
-     * @throws IllegalArgumentException when the file is listed with different digests
-     */
-    public static String findSha256(String sums, String fileName) {
-        if (sums == null || fileName == null) {
-            return null;
-        }
-        String result = null;
-        for (String raw : sums.split("\n")) {
-            String line = raw.endsWith("\r") ? raw.substring(0, raw.length() - 1) : raw;
-            Matcher m = SUMS_LINE.matcher(line);
-            if (!m.matches()) {
-                continue;
-            }
-            String name = m.group(2);
-            if (name.startsWith("./")) {
-                name = name.substring(2);
-            }
-            if (!name.equals(fileName)) {
-                continue;
-            }
-            String digest = m.group(1).toLowerCase(Locale.ROOT);
-            if (result != null && !result.equals(digest)) {
-                throw new IllegalArgumentException("conflicting SHA256SUMS entries for " + fileName);
-            }
-            result = digest;
-        }
-        return result;
     }
 
     public static String toHex(byte[] bytes) {
