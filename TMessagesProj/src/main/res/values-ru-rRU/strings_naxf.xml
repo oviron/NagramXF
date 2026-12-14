@@ -22,8 +22,16 @@
     <string name="GitHubUpdateAutoCheck">Проверять автоматически раз в сутки</string>
     <string name="GitHubUpdateOn">Вкл.</string>
     <string name="GitHubUpdateOff">Выкл.</string>
-    <string name="GitHubUpdateAutoOn">GitHub, ежедневно</string>
-    <string name="GitHubUpdateAutoOff">GitHub, вручную</string>
+    <string name="GitHubUpdateTo">Обновить до %1$s</string>
+    <string name="GitHubUpdateChecking">Проверка обновлений…</string>
+    <string name="GitHubUpdateDownloadingPercent">Загрузка %2$d%% · %1$s</string>
+    <string name="GitHubUpdateInstalling">Установка обновления…</string>
+    <string name="GitHubUpdateInstalled">Установлена: %1$s</string>
+    <string name="GitHubUpdateLatest">последняя версия</string>
+    <string name="GitHubUpdateTapToInstall">нажмите, чтобы установить</string>
+    <string name="GitHubUpdateTapToCancel">нажмите, чтобы остановить</string>
+    <string name="GitHubUpdateTapToConfirm">нажмите, чтобы подтвердить установку</string>
+    <string name="GitHubUpdateStopDownload">Остановить загрузку обновления?</string>
     <!-- Pillstack -->
     <string name="PillStackPills">Панель капсул</string>
     <string name="PillStackPillsInfo">Интерактивные виджеты в поле поиска</string>

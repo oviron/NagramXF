@@ -21,7 +21,9 @@ import android.text.Spanned;
 import android.text.TextWatcher;
 import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -47,6 +49,7 @@ import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.BasePermissionsActivity;
 import org.telegram.ui.Cells.SettingsSearchCell;
 import org.telegram.ui.Cells.TextCell;
+import org.telegram.ui.Cells.TextDetailSettingsCell;
 import org.telegram.ui.Components.EditTextBoldCursor;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.RecyclerListView;
@@ -60,6 +63,8 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.UUID;
 
+import kotlin.Unit;
+
 import tw.nekomimi.nekogram.NekoConfig;
 import tw.nekomimi.nekogram.helpers.AppRestartHelper;
 import tw.nekomimi.nekogram.helpers.CloudSettingsHelper;
@@ -67,6 +72,8 @@ import tw.nekomimi.nekogram.helpers.PasscodeHelper;
 import tw.nekomimi.nekogram.helpers.SettingsBackupHelper;
 import tw.nekomimi.nekogram.helpers.SettingsHelper;
 import tw.nekomimi.nekogram.helpers.SettingsSearchResult;
+import tw.nekomimi.nekogram.helpers.update.GitHubReleaseUpdater;
+import tw.nekomimi.nekogram.ui.BottomBuilder;
 import tw.nekomimi.nekogram.utils.AlertUtil;
 
 public class NekoSettingsActivity extends BaseNekoSettingsActivity {
@@ -79,6 +86,14 @@ public class NekoSettingsActivity extends BaseNekoSettingsActivity {
     private static final int MENU_RESTART = 6;
 
     private ActionBarMenuItem overflowItem;
+
+    private int updateRow;
+    private int updateEndRow;
+    private final GitHubReleaseUpdater.StateListener updaterListener = () -> {
+        if (listAdapter != null && updateRow >= 0) {
+            listAdapter.notifyItemChanged(updateRow, PARTIAL);
+        }
+    };
 
     private int generalRow;
     private int appearanceRow;
@@ -98,6 +113,13 @@ public class NekoSettingsActivity extends BaseNekoSettingsActivity {
     protected void updateRows() {
         super.updateRows();
 
+        if (GitHubReleaseUpdater.isEnabled()) {
+            updateRow = addRow();
+            updateEndRow = addRow();
+        } else {
+            updateRow = -1;
+            updateEndRow = -1;
+        }
         generalRow = addRow();
         appearanceRow = addRow();
         ayuMomentsRow = addRow();
@@ -128,8 +150,57 @@ public class NekoSettingsActivity extends BaseNekoSettingsActivity {
     }
 
     @Override
+    public boolean onFragmentCreate() {
+        if (GitHubReleaseUpdater.isEnabled()) {
+            GitHubReleaseUpdater.getInstance().addStateListener(updaterListener);
+        }
+        return super.onFragmentCreate();
+    }
+
+    @Override
+    public void onFragmentDestroy() {
+        GitHubReleaseUpdater.getInstance().removeStateListener(updaterListener);
+        super.onFragmentDestroy();
+    }
+
+    @Override
     public View createView(Context context) {
         View view = super.createView(context);
+
+        if (updateRow >= 0) {
+            // Added after the list's own click detection, so a tap ends here before its delayed click is dispatched.
+            listView.addOnItemTouchListener(new RecyclerView.SimpleOnItemTouchListener() {
+                private final int touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+                private boolean onUpdateRow;
+                private float downX, downY;
+
+                @Override
+                public boolean onInterceptTouchEvent(@NonNull RecyclerView rv, @NonNull MotionEvent e) {
+                    int action = e.getActionMasked();
+                    if (action == MotionEvent.ACTION_DOWN) {
+                        View child = rv.findChildViewUnder(e.getX(), e.getY());
+                        onUpdateRow = child != null && rv.getChildAdapterPosition(child) == updateRow;
+                        downX = e.getX();
+                        downY = e.getY();
+                    } else if ((action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP)
+                            && Math.hypot(e.getX() - downX, e.getY() - downY) > touchSlop) {
+                        // A drag, not a tap: it queues no click and must not confirm anything.
+                        action = MotionEvent.ACTION_CANCEL;
+                    }
+                    if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                        action = MotionEvent.ACTION_CANCEL;
+                    }
+                    if (onUpdateRow && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)) {
+                        GitHubReleaseUpdater.getInstance().onSettingsRowTouch(action);
+                        if (action == MotionEvent.ACTION_CANCEL) {
+                            // Stays invalid through the end of this gesture.
+                            onUpdateRow = false;
+                        }
+                    }
+                    return false;
+                }
+            });
+        }
 
         SimpleActionBarMenu menu = simpleActionBar.createMenu();
         menu.addItem(MENU_SEARCH, R.drawable.ic_ab_search, resourcesProvider);
@@ -385,7 +456,11 @@ public class NekoSettingsActivity extends BaseNekoSettingsActivity {
     @SuppressLint("ApplySharedPref")
     @Override
     protected void onItemClick(View view, int position, float x, float y) {
-        if (position == chatRow) {
+        if (position == updateRow) {
+            if (getParentActivity() instanceof LaunchActivity) {
+                GitHubReleaseUpdater.getInstance().onSettingsClick((LaunchActivity) getParentActivity());
+            }
+        } else if (position == chatRow) {
             presentFragment(new NekoChatSettingsActivity());
         } else if (position == generalRow) {
             presentFragment(new NekoGeneralSettingsActivity());
@@ -409,6 +484,21 @@ public class NekoSettingsActivity extends BaseNekoSettingsActivity {
     }
 
     @Override
+    protected boolean onItemLongClick(View view, int position, float x, float y) {
+        if (position != updateRow) {
+            return false;
+        }
+        BottomBuilder builder = new BottomBuilder(getParentActivity());
+        builder.addTitle(getString(R.string.CheckUpdate));
+        builder.addItem(GitHubReleaseUpdater.getAutoCheckToggleLabel(), R.drawable.msg_channel, (it) -> {
+            GitHubReleaseUpdater.setAutoCheckEnabled(!GitHubReleaseUpdater.isAutoCheckEnabled());
+            return Unit.INSTANCE;
+        });
+        showDialog(builder.create());
+        return true;
+    }
+
+    @Override
     protected BaseListAdapter createAdapter(Context context) {
         return new ListAdapter(context);
     }
@@ -425,6 +515,15 @@ public class NekoSettingsActivity extends BaseNekoSettingsActivity {
             switch (viewType) {
                 case TYPE_SHADOW: {
                     holder.itemView.setBackground(Theme.getThemedDrawable(mContext, R.drawable.greydivider, Theme.key_windowBackgroundGrayShadow));
+                    break;
+                }
+                case TYPE_DETAIL_SETTINGS: {
+                    if (position == updateRow) {
+                        GitHubReleaseUpdater updater = GitHubReleaseUpdater.getInstance();
+                        TextDetailSettingsCell detailCell = (TextDetailSettingsCell) holder.itemView;
+                        detailCell.setMultilineDetail(true);
+                        detailCell.setTextAndValueAndIcon(updater.getSettingsTitle(), updater.getSettingsDetail(), R.drawable.msg_download, false);
+                    }
                     break;
                 }
                 case TYPE_TEXT: {
@@ -458,8 +557,10 @@ public class NekoSettingsActivity extends BaseNekoSettingsActivity {
 
         @Override
         public int getItemViewType(int position) {
-            if (position == categoriesEndRow || position == cloudSyncEndRow) {
+            if (position == categoriesEndRow || position == cloudSyncEndRow || position == updateEndRow) {
                 return TYPE_SHADOW;
+            } else if (position == updateRow) {
+                return TYPE_DETAIL_SETTINGS;
             } else if (position == chatRow || position == generalRow || position == appearanceRow || position == ayuMomentsRow || position == pluginsRow || position == passcodeRow || position == experimentRow || position == cloudSyncRow || position == translatorRow || position == aboutRow) {
                 return TYPE_TEXT;
             }

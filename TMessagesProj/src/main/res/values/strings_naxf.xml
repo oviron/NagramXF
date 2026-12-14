@@ -23,8 +23,16 @@
     <string name="GitHubUpdateAutoCheck">Check automatically every 24 hours</string>
     <string name="GitHubUpdateOn">On</string>
     <string name="GitHubUpdateOff">Off</string>
-    <string name="GitHubUpdateAutoOn">GitHub, daily</string>
-    <string name="GitHubUpdateAutoOff">GitHub, manual</string>
+    <string name="GitHubUpdateTo">Update to %1$s</string>
+    <string name="GitHubUpdateChecking">Checking for updates…</string>
+    <string name="GitHubUpdateDownloadingPercent">Downloading %2$d%% · %1$s</string>
+    <string name="GitHubUpdateInstalling">Installing the update…</string>
+    <string name="GitHubUpdateInstalled">Installed: %1$s</string>
+    <string name="GitHubUpdateLatest">latest version</string>
+    <string name="GitHubUpdateTapToInstall">tap to install</string>
+    <string name="GitHubUpdateTapToCancel">tap to stop</string>
+    <string name="GitHubUpdateTapToConfirm">tap to confirm the installation</string>
+    <string name="GitHubUpdateStopDownload">Stop downloading the update?</string>
     <!-- Pillstack (ported from exteragram/ayuGram) -->
     <string name="PillStackPills">Pill Stack</string>
     <string name="PillStackPillsInfo">Display interactive pills in the search field</string>
