@@ -80,6 +80,8 @@ public final class GitHubReleaseUpdater {
     private static final String KEY_SESSION_ID = "session_id";
     private static final String KEY_SESSION_PHASE = "session_phase";
     private static final String KEY_SESSION_TIME = "session_time_ms";
+    private static final String KEY_AVAILABLE_TAG = "available_tag";
+    private static final String KEY_AVAILABLE_CODE = "available_code";
     private static final String DIR = "github_update";
     private static final int MAX_JSON_BYTES = 2 * 1024 * 1024;
     private static final int MAX_SUMS_BYTES = 64 * 1024;
@@ -103,6 +105,22 @@ public final class GitHubReleaseUpdater {
     private static final int PERSISTED_AWAITING_USER = 2;
     private static final int PERSISTED_STAGING = 3;
 
+    /** The automatic check: offers a newer release in a dialog, only in the foreground. */
+    private static final int MODE_AUTO = 0;
+    /** A manual check: reports the result, offers a newer release in a dialog. */
+    private static final int MODE_MANUAL = 1;
+    /** A check from the settings row: like {@link #MODE_MANUAL}, the download shows its progress in the row. */
+    private static final int MODE_SETTINGS = 2;
+    /** A tap on the settings row that shows a known update: installs a newer release right away. */
+    private static final int MODE_SETTINGS_INSTALL = 3;
+
+    /**
+     * Notified on the main thread whenever the state shown by the settings row changes.
+     */
+    public interface StateListener {
+        void onUpdaterStateChanged();
+    }
+
     private static final GitHubReleaseUpdater INSTANCE = new GitHubReleaseUpdater();
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
@@ -122,6 +140,25 @@ public final class GitHubReleaseUpdater {
     private boolean launchConfirmOnResume;
     private WeakReference<LaunchActivity> lastActivity = new WeakReference<>(null);
     private Download currentDownload;
+    private boolean pendingPermissionInline;
+    private final ArrayList<StateListener> listeners = new ArrayList<>();
+    // Shown by the settings row.
+    private String downloadTag;
+    private int downloadPercent = -1;
+    private String lastError;
+    private boolean lastCheckLatest;
+    // The release the row last displayed, and the one it displayed when it was tapped: a tap installs right away
+    // only if the check finds that same release.
+    private String shownTag;
+    private long shownCode;
+    // Taken when the row is touched and confirmed when that touch ends as a tap; dropped if the row shows something
+    // else in between or before the click arrives, and while a newer touch is still in progress.
+    private boolean touchPending;
+    private boolean touchValid;
+    private String touchTag;
+    private long touchCode;
+    private String advertisedTag;
+    private long advertisedCode;
 
     // Guarded by this; the persisted copy lets a new process recognise the installer callbacks.
     private int activeSessionId = -1;
@@ -150,13 +187,6 @@ public final class GitHubReleaseUpdater {
     }
 
     /**
-     * Short description of the update source for settings rows.
-     */
-    public static String getAutoCheckSummary() {
-        return getString(isAutoCheckEnabled() ? R.string.GitHubUpdateAutoOn : R.string.GitHubUpdateAutoOff);
-    }
-
-    /**
      * Label of the settings item that toggles the automatic check.
      */
     public static String getAutoCheckToggleLabel() {
@@ -166,6 +196,170 @@ public final class GitHubReleaseUpdater {
     private static String installedLabel() {
         return TextUtils.isEmpty(BuildConfig.GITHUB_RELEASE_TAG) ? BuildConfig.VERSION_NAME : BuildConfig.GITHUB_RELEASE_TAG;
     }
+
+    // region Settings row
+
+    public void addStateListener(StateListener listener) {
+        if (!listeners.contains(listener)) {
+            listeners.add(listener);
+        }
+    }
+
+    public void removeStateListener(StateListener listener) {
+        listeners.remove(listener);
+    }
+
+    private void notifyState() {
+        for (StateListener listener : new ArrayList<>(listeners)) {
+            listener.onUpdaterStateChanged();
+        }
+    }
+
+    /**
+     * Tag of the newer release found by the last check, kept across restarts until it is installed or a check no
+     * longer reports it; null if there is none.
+     */
+    private static String getAvailableTag() {
+        SharedPreferences prefs = prefs();
+        String tag = prefs.getString(KEY_AVAILABLE_TAG, null);
+        if (tag == null) {
+            return null;
+        }
+        try {
+            if (GitHubReleaseLogic.isNewer(installedVersionCode(), prefs.getLong(KEY_AVAILABLE_CODE, 0))) {
+                return tag;
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+        prefs.edit().remove(KEY_AVAILABLE_TAG).remove(KEY_AVAILABLE_CODE).apply();
+        return null;
+    }
+
+    private static void setAvailable(Release release) {
+        SharedPreferences.Editor editor = prefs().edit();
+        if (release == null) {
+            editor.remove(KEY_AVAILABLE_TAG).remove(KEY_AVAILABLE_CODE);
+        } else {
+            editor.putString(KEY_AVAILABLE_TAG, release.tag).putLong(KEY_AVAILABLE_CODE, release.versionCode);
+        }
+        editor.apply();
+    }
+
+    /**
+     * Title of the settings row: what a tap does, or what is going on.
+     */
+    public String getSettingsTitle() {
+        if (phase != Phase.IDLE) {
+            setShown(null, 0);
+        }
+        switch (phase) {
+            case DOWNLOADING:
+                return downloadPercent > 0
+                        ? formatString(R.string.GitHubUpdateDownloadingPercent, downloadTag, downloadPercent)
+                        : formatString(R.string.GitHubUpdateDownloading, downloadTag);
+            case INSTALLING:
+            case AWAITING_USER:
+                return getString(R.string.GitHubUpdateInstalling);
+        }
+        if (checking) {
+            setShown(null, 0);
+            return getString(R.string.GitHubUpdateChecking);
+        }
+        String available = getAvailableTag();
+        setShown(available, available != null ? prefs().getLong(KEY_AVAILABLE_CODE, 0) : 0);
+        return available != null ? formatString(R.string.GitHubUpdateTo, available) : getString(R.string.CheckUpdate);
+    }
+
+    private void setShown(String tag, long code) {
+        if (!TextUtils.equals(tag, shownTag) || code != shownCode) {
+            shownTag = tag;
+            shownCode = code;
+            touchPending = false;
+            touchValid = false;
+        }
+    }
+
+    /**
+     * Touch events of the settings row: the release the user sees when a tap ends is the one that tap installs.
+     *
+     * @param action {@link android.view.MotionEvent#ACTION_DOWN}, {@code ACTION_UP} or {@code ACTION_CANCEL}
+     */
+    public void onSettingsRowTouch(int action) {
+        if (action == android.view.MotionEvent.ACTION_DOWN) {
+            touchPending = true;
+            touchValid = false;
+            touchTag = shownTag;
+            touchCode = shownCode;
+        } else if (action == android.view.MotionEvent.ACTION_UP) {
+            touchValid = touchPending;
+            touchPending = false;
+        } else if (action == android.view.MotionEvent.ACTION_CANCEL) {
+            touchPending = false;
+            touchValid = false;
+        }
+    }
+
+    /**
+     * Detail line of the settings row: the installed version and the result of the last check.
+     */
+    public String getSettingsDetail() {
+        String status = null;
+        if (phase == Phase.DOWNLOADING) {
+            status = getString(R.string.GitHubUpdateTapToCancel);
+        } else if (phase == Phase.AWAITING_USER) {
+            status = getString(R.string.GitHubUpdateTapToConfirm);
+        } else if (phase == Phase.IDLE && !checking) {
+            // The last error first: a tap on a known update retries it.
+            if (lastError != null) {
+                status = lastError;
+            } else if (getAvailableTag() != null) {
+                status = getString(R.string.GitHubUpdateTapToInstall);
+            } else if (lastCheckLatest) {
+                status = getString(R.string.GitHubUpdateLatest);
+            }
+        }
+        String installed = formatString(R.string.GitHubUpdateInstalled, installedLabel());
+        return status == null ? installed : installed + " · " + status;
+    }
+
+    /**
+     * A tap on the settings row: installs a known update, otherwise checks and offers what it finds. Download
+     * progress and errors are shown in the row.
+     */
+    public void onSettingsClick(LaunchActivity activity) {
+        attach(activity);
+        restoreOnce();
+        reconcileSession(activity);
+        if (checking) {
+            return;
+        }
+        if (phase == Phase.DOWNLOADING) {
+            Download download = currentDownload;
+            if (download == null) {
+                return;
+            }
+            AlertDialog.Builder builder = new AlertDialog.Builder(activity);
+            builder.setTitle(formatString(R.string.GitHubUpdateDownloading, downloadTag));
+            builder.setMessage(getString(R.string.GitHubUpdateStopDownload));
+            builder.setPositiveButton(getString(R.string.Stop), (dialog, which) -> {
+                if (!download.cancel()) {
+                    toast(getString(R.string.GitHubUpdateInProgress));
+                }
+            });
+            builder.setNegativeButton(getString(R.string.Cancel), null);
+            showDialog(activity, builder.create());
+            return;
+        }
+        // What the row displayed when it was touched: the click is dispatched with a delay, and a release that
+        // appeared in the row meanwhile (or a click without a touch) gets the offer dialog first.
+        advertisedTag = touchValid ? touchTag : null;
+        advertisedCode = touchValid ? touchCode : 0;
+        touchValid = false;
+        runCheck(activity, advertisedTag != null ? MODE_SETTINGS_INSTALL : MODE_SETTINGS, null);
+    }
+
+    // endregion
 
     // region Check
 
@@ -193,6 +387,11 @@ public final class GitHubReleaseUpdater {
                 return;
             }
         }
+        runCheck(activity, force ? MODE_MANUAL : MODE_AUTO, progress);
+    }
+
+    private void runCheck(LaunchActivity activity, int mode, Browser.Progress progress) {
+        boolean force = mode != MODE_AUTO;
         if (checking) {
             if (force) {
                 manualCheckWaiting = true;
@@ -212,6 +411,9 @@ public final class GitHubReleaseUpdater {
             return;
         }
         checking = true;
+        lastError = null;
+        lastCheckLatest = false;
+        notifyState();
         if (progress != null) {
             progress.init();
         }
@@ -229,6 +431,7 @@ public final class GitHubReleaseUpdater {
             AndroidUtilities.runOnUIThread(() -> {
                 checking = false;
                 boolean manual = force || manualCheckWaiting;
+                int reportMode = force ? mode : manual ? MODE_MANUAL : MODE_AUTO;
                 manualCheckWaiting = false;
                 endProgress(progress);
                 // The activity that started the check may have been recreated meanwhile: report to the current one.
@@ -244,17 +447,32 @@ public final class GitHubReleaseUpdater {
                 } else if (!result.newer || target != null) {
                     prefs().edit().putLong(KEY_LAST_CHECK, now).apply();
                 }
-                onCheckResult(target, manual, result, failure);
+                onCheckResult(target, reportMode, result, failure);
+                notifyState();
             });
         });
     }
 
-    private void onCheckResult(LaunchActivity activity, boolean force, Release release, String error) {
-        if (phase != Phase.IDLE) {
-            return;
-        }
+    private void onCheckResult(LaunchActivity activity, int mode, Release release, String error) {
+        boolean force = mode != MODE_AUTO;
         if (error == null && release.problem != null) {
             error = release.problem;
+            // The latest release is known and cannot be installed now: an offer of another release no longer
+            // applies, an offer of this one stays (the problem may be temporary, and taps report it).
+            if (!release.tag.equals(prefs().getString(KEY_AVAILABLE_TAG, null))) {
+                setAvailable(null);
+            }
+        }
+        if (error != null) {
+            lastError = formatString(R.string.GitHubUpdateCheckFailed, error);
+        } else if (release.newer) {
+            setAvailable(release);
+        } else {
+            setAvailable(null);
+            lastCheckLatest = true;
+        }
+        if (phase != Phase.IDLE) {
+            return;
         }
         if (error != null) {
             if (force) {
@@ -276,6 +494,13 @@ public final class GitHubReleaseUpdater {
         if (activity == null) {
             return;
         }
+        boolean inline = mode == MODE_SETTINGS || mode == MODE_SETTINGS_INSTALL;
+        if (mode == MODE_SETTINGS_INSTALL && release.tag.equals(advertisedTag)
+                && release.versionCode != null && release.versionCode == advertisedCode) {
+            // The user tapped the update the row showed; a different release is offered in the dialog below.
+            startUpdate(activity, release, true);
+            return;
+        }
         String notes = release.body == null ? "" : release.body.trim();
         if (notes.length() > 1500) {
             notes = notes.substring(0, 1500) + "…";
@@ -287,7 +512,7 @@ public final class GitHubReleaseUpdater {
         AlertDialog.Builder builder = new AlertDialog.Builder(activity);
         builder.setTitle(getString(R.string.GitHubUpdateAvailable));
         builder.setMessage(message);
-        builder.setPositiveButton(getString(R.string.GitHubUpdateInstall), (dialog, which) -> startUpdate(activity, release));
+        builder.setPositiveButton(getString(R.string.GitHubUpdateInstall), (dialog, which) -> startUpdate(activity, release, inline));
         builder.setNegativeButton(getString(R.string.GitHubUpdateLater), null);
         showDialog(activity, builder.create());
     }
@@ -352,14 +577,23 @@ public final class GitHubReleaseUpdater {
             release.problem = getString(R.string.GitHubUpdateNoChecksum);
         } else {
             // Resolved before offering the update, so a release without a usable checksum is never offered.
-            String sums = new String(httpGet(sumsUrl, "application/octet-stream", MAX_SUMS_BYTES), StandardCharsets.UTF_8);
+            String sums = null;
             try {
-                release.sha256 = GitHubReleaseLogic.findSha256(sums, release.apkName);
-            } catch (IllegalArgumentException e) {
-                release.sha256 = null;
+                sums = new String(httpGet(sumsUrl, "application/octet-stream", MAX_SUMS_BYTES), StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                // Keeps the identity of the release, which tells whether an earlier offer still applies.
+                FileLog.e(e);
+                release.problem = describe(e);
             }
-            if (release.sha256 == null) {
-                release.problem = getString(R.string.GitHubUpdateNoChecksum);
+            if (sums != null) {
+                try {
+                    release.sha256 = GitHubReleaseLogic.findSha256(sums, release.apkName);
+                } catch (IllegalArgumentException e) {
+                    release.sha256 = null;
+                }
+                if (release.sha256 == null) {
+                    release.problem = getString(R.string.GitHubUpdateNoChecksum);
+                }
             }
         }
         return release;
@@ -369,7 +603,10 @@ public final class GitHubReleaseUpdater {
 
     // region Download, verify, install
 
-    private void startUpdate(LaunchActivity activity, Release release) {
+    /**
+     * @param inline whether the progress is shown by the settings row instead of a dialog
+     */
+    private void startUpdate(LaunchActivity activity, Release release, boolean inline) {
         if (phase != Phase.IDLE || release.problem != null || !release.newer) {
             return;
         }
@@ -383,11 +620,14 @@ public final class GitHubReleaseUpdater {
                 try {
                     // Continued in onActivityResumed when the user comes back from the settings screen.
                     pendingPermissionRelease = release;
+                    pendingPermissionInline = inline;
                     activity.startActivity(intent);
                 } catch (Exception e) {
                     FileLog.e(e);
                     pendingPermissionRelease = null;
-                    toast(getString(R.string.GitHubUpdatePermissionDenied));
+                    lastError = getString(R.string.GitHubUpdatePermissionDenied);
+                    notifyState();
+                    toast(lastError);
                 }
             });
             builder.setNegativeButton(getString(R.string.Cancel), null);
@@ -397,25 +637,40 @@ public final class GitHubReleaseUpdater {
         phase = Phase.DOWNLOADING;
         Download download = new Download();
         currentDownload = download;
+        downloadTag = release.tag;
+        downloadPercent = -1;
+        lastError = null;
+        notifyState();
 
-        AlertDialog progressDialog = new AlertDialog(activity, AlertDialog.ALERT_TYPE_LOADING);
-        progressDialog.setMessage(formatString(R.string.GitHubUpdateDownloading, release.tag));
-        progressDialog.setNegativeButton(getString(R.string.Cancel), (dialog, which) -> {
-            if (!download.cancel()) {
-                // Too late: the session is being committed.
-                toast(getString(R.string.GitHubUpdateInProgress));
-            }
-        });
-        showDialog(activity, progressDialog);
+        AlertDialog progressDialog;
+        if (inline) {
+            progressDialog = null;
+        } else {
+            progressDialog = new AlertDialog(activity, AlertDialog.ALERT_TYPE_LOADING);
+            progressDialog.setMessage(formatString(R.string.GitHubUpdateDownloading, release.tag));
+            progressDialog.setNegativeButton(getString(R.string.Cancel), (dialog, which) -> {
+                if (!download.cancel()) {
+                    // Too late: the session is being committed.
+                    toast(getString(R.string.GitHubUpdateInProgress));
+                }
+            });
+            showDialog(activity, progressDialog);
+        }
 
         executor.execute(() -> {
             String error = null;
             int committedSession = -1;
             try {
                 File apk = downloadAndVerify(release, download, percent -> AndroidUtilities.runOnUIThread(() -> {
-                    try {
-                        progressDialog.setProgress(percent);
-                    } catch (Exception ignored) {
+                    if (currentDownload == download && downloadPercent != percent) {
+                        downloadPercent = percent;
+                        notifyState();
+                    }
+                    if (progressDialog != null) {
+                        try {
+                            progressDialog.setProgress(percent);
+                        } catch (Exception ignored) {
+                        }
                     }
                 }));
                 download.checkCancelled();
@@ -433,18 +688,26 @@ public final class GitHubReleaseUpdater {
             final boolean committed = committedSession != -1;
             AndroidUtilities.runOnUIThread(() -> {
                 currentDownload = null;
-                try {
-                    progressDialog.dismiss();
-                } catch (Exception ignored) {
+                downloadPercent = -1;
+                if (progressDialog != null) {
+                    try {
+                        progressDialog.dismiss();
+                    } catch (Exception ignored) {
+                    }
                 }
                 if (committed) {
                     // A fast installer callback may already have moved the phase on.
                     if (phase == Phase.DOWNLOADING) {
                         phase = Phase.INSTALLING;
                     }
+                    notifyState();
                     return;
                 }
                 phase = Phase.IDLE;
+                if (failure != null) {
+                    lastError = formatString(R.string.GitHubUpdateFailed, failure);
+                }
+                notifyState();
                 if (failure != null) {
                     Activity current = foregroundActivity();
                     if (current != null) {
@@ -695,6 +958,7 @@ public final class GitHubReleaseUpdater {
                 }
                 phase = Phase.AWAITING_USER;
                 pendingConfirm = confirm;
+                notifyState();
                 showConfirmWhenForeground();
                 break;
             }
@@ -758,6 +1022,10 @@ public final class GitHubReleaseUpdater {
         pendingConfirm = null;
         launchConfirmOnResume = false;
         executor.execute(this::deleteUpdateDir);
+        if (message != null) {
+            lastError = message;
+        }
+        notifyState();
         if (message != null) {
             toast(message);
         }
@@ -939,9 +1207,11 @@ public final class GitHubReleaseUpdater {
         if (release != null) {
             pendingPermissionRelease = null;
             if (canInstallPackages()) {
-                startUpdate(activity, release);
+                startUpdate(activity, release, pendingPermissionInline);
             } else {
-                toast(getString(R.string.GitHubUpdatePermissionDenied));
+                lastError = getString(R.string.GitHubUpdatePermissionDenied);
+                notifyState();
+                toast(lastError);
             }
         }
     }

@@ -1654,10 +1654,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         });
 
         if (GitHubReleaseUpdater.isEnabled()) {
-            builder.addItem(GitHubReleaseUpdater.getAutoCheckToggleLabel(), R.drawable.sync_outline_28, (it) -> {
-                GitHubReleaseUpdater.setAutoCheckEnabled(!GitHubReleaseUpdater.isAutoCheckEnabled());
-                return Unit.INSTANCE;
-            });
+            // The update source and its automatic check are managed from the update row of the Nagram settings.
             builder.show();
             return;
         }
