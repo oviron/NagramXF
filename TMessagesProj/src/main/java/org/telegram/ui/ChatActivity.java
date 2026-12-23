@@ -19145,7 +19145,7 @@ public class ChatActivity extends BaseFragment implements
                         inlineUpdate2();
                     }
                     getMessagesController().markDialogAsRead(dialog_id, minMessageId[0], minMessageId[0], maxDate[0], false, threadId, 0, true, scheduledRead);
-                    if (threadId != 0 && (replyOriginalChat != null || UserObject.isBotForum(currentUser) || ChatObject.isMonoForum(currentChat) && ChatObject.canManageMonoForum(currentAccount, currentChat))) {
+                    if (threadId != 0 && minMessageId[0] > 0 && minMessageId[0] != Integer.MAX_VALUE && (replyOriginalChat != null || UserObject.isBotForum(currentUser) || ChatObject.isMonoForum(currentChat) && ChatObject.canManageMonoForum(currentAccount, currentChat))) {
                         replyMaxReadId = Math.max(minMessageId[0], replyMaxReadId);
                         int readMaxId = Math.max(replyMaxReadId, threadMaxInboxReadId);
                         long chatId = currentChat != null ? currentChat.id : -currentUser.id;
